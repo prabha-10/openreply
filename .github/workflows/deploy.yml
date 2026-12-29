@@ -1,0 +1,79 @@
+name: Deploy
+
+# Deploys main to an instabox server after the CI workflow passes.
+#
+# The server has no public address, so nothing here connects to it directly:
+# the instabox CLI uploads the code and runs scripts/deploy-server.sh there.
+#
+# Settings -> Secrets and variables -> Actions:
+#   * Variable INSTABOX_MACHINE  - the server's name. Until it is set, this
+#                                  workflow is skipped.
+#   * Secret   INSTABOX_API_KEY  - an instabox API key with machines:write.
+#
+# The app's own secrets are not in GitHub. They are in
+# /data/workspace/openreply/.env on the server.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  # Deploys the chosen branch at once, without waiting for CI.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-server
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to server
+    # event == 'push' keeps out CI runs of pull requests, which can come from
+    # anyone's fork.
+    if: >-
+      vars.INSTABOX_MACHINE != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MACHINE: ${{ vars.INSTABOX_MACHINE }}
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      RELEASES: /data/workspace/openreply/releases
+      # Pinned, because this tool can run commands on the server.
+      INSTABOX_VERSION: 0.8.951
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+
+      - name: Install the instabox CLI
+        run: npm install -g "instabox@$INSTABOX_VERSION"
+
+      - name: Upload the code
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          # Wakes a server that paused itself. One that was stopped by hand
+          # stays stopped, and this fails.
+          instabox wake "$MACHINE"
+          # Sends only the files git tracks.
+          instabox push "$MACHINE" ./ "$RELEASES/$SHA" -p
+
+      - name: Build and restart
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          # A background job, because a plain exec stops after 10 minutes.
+          job=$(instabox exec --background "$MACHINE" --json -- \
+            "bash '$RELEASES/$SHA/scripts/deploy-server.sh' '$RELEASES/$SHA'" | jq -er .jobId)
+          # logs shows progress; wait decides whether the deploy succeeded.
+          instabox jobs logs "$MACHINE" "$job" -f || true
+          instabox jobs wait "$MACHINE" "$job" --timeout 30m
