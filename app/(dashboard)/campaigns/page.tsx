@@ -6,6 +6,7 @@
  * Shows all campaigns as cards with toggle and delete.
  */
 
+import { useI18n } from "@/lib/i18n/provider";
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -29,6 +30,9 @@ interface Campaign {
   publicReplyEnabled: boolean;
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
+  requireFollow: boolean;
+  followPromptMessage: string | null;
+  followPromptButtonLabel: string | null;
   isActive: boolean;
   wholeWordMatch: boolean;
   instagramAccountId: string;
@@ -44,6 +48,7 @@ interface Campaign {
   trackedLinks: Array<{
     id: string;
     slug: string;
+    label: string | null;
     destinationUrl: string;
     trackedUrl: string;
     _count: { clicks: number };
@@ -59,6 +64,7 @@ interface Campaign {
 }
 
 export default function CampaignsPage() {
+  const { t, label } = useI18n();
   const router = useRouter();
   const [automations, setAutomations] = useState<Campaign[]>([]);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
@@ -75,6 +81,7 @@ export default function CampaignsPage() {
     postUrl: string | null;
   } | null>(null);
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "paused">(
     "all"
@@ -207,8 +214,23 @@ export default function CampaignsPage() {
     }
   }
 
+  async function copyReelUrl(auto: Campaign) {
+    setMenuOpenId(null);
+    if (!auto.postUrl) return;
+    try {
+      await navigator.clipboard.writeText(auto.postUrl);
+      setCopiedId(auto.id);
+      window.setTimeout(
+        () => setCopiedId((cur) => (cur === auto.id ? null : cur)),
+        1500
+      );
+    } catch (err) {
+      console.error("Failed to copy reel URL:", err);
+    }
+  }
+
   async function deleteAutomation(id: string) {
-    if (!confirm("Delete this campaign? This cannot be undone.")) return;
+    if (!confirm(t("Delete this campaign? This cannot be undone."))) return;
     try {
       await fetch(`/api/automations?id=${id}`, { method: "DELETE" });
       setAutomations((prev) => prev.filter((a) => a.id !== id));
@@ -217,32 +239,14 @@ export default function CampaignsPage() {
     }
   }
 
-  async function duplicateAutomation(auto: Campaign) {
+  // The copy is made server-side from the stored campaign, so settings this
+  // list never loads (the DM trigger, the follow-up, the link button label)
+  // still come along.
+  async function duplicateAutomation(id: string) {
     setMenuOpenId(null);
-    const specific = !auto.matchAnyPost && !auto.pendingNextReel;
     try {
-      const res = await fetch("/api/automations", {
+      const res = await fetch(`/api/automations/duplicate?id=${id}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: `${auto.name} copy`,
-          instagramAccountId: auto.instagramAccountId,
-          postId: specific ? auto.postId : null,
-          postUrl: specific ? auto.postUrl : null,
-          matchAnyPost: auto.matchAnyPost,
-          pendingNextReel: auto.pendingNextReel,
-          matchAnyWord: auto.matchAnyWord,
-          keywords: auto.keywords,
-          dmMessage: auto.dmMessage,
-          openingDmEnabled: auto.openingDmEnabled,
-          openingDmMessage: auto.openingDmMessage,
-          openingDmButtonLabel: auto.openingDmButtonLabel,
-          publicReplyEnabled: auto.publicReplyEnabled,
-          publicReplyMessages: auto.publicReplyMessages,
-          trackedDestinationUrl: auto.trackedLinks[0]?.destinationUrl ?? "",
-          wholeWordMatch: auto.wholeWordMatch,
-          isActive: false,
-        }),
       });
       const data = await res.json();
       if (data.success) void fetchAutomations();
@@ -280,14 +284,12 @@ export default function CampaignsPage() {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-sm text-muted">
-            {filtered.length}
             {filtered.length !== automations.length
-              ? ` of ${automations.length}`
-              : ""}{" "}
-            campaign{automations.length !== 1 ? "s" : ""}
+              ? t("{count} of {total} campaigns", { count: filtered.length, total: automations.length })
+              : t(automations.length === 1 ? "{count} campaign" : "{count} campaigns", { count: automations.length })}
           </p>
         </div>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <div className="flex flex-wrap items-end gap-3">
           {accounts.length > 1 && (
             <AccountSelect
               accounts={accounts}
@@ -297,15 +299,15 @@ export default function CampaignsPage() {
           )}
           <Link
             href="/campaigns/import"
-            className="px-4 py-2 rounded border border-border text-sm font-medium text-muted hover:text-foreground"
+            className="flex-1 rounded border border-border px-4 py-2 text-center text-sm font-medium text-muted hover:text-foreground sm:flex-none"
           >
-            Import
+            {t("Import")}
           </Link>
           <Link
             href="/campaigns/new"
-            className="px-4 py-2 rounded bg-accent text-sm font-medium text-white hover:bg-accent-hover"
+            className="flex-1 rounded bg-accent px-4 py-2 text-center text-sm font-medium text-white hover:bg-accent-hover sm:flex-none"
           >
-            New Campaign
+            {t("New Campaign")}
           </Link>
         </div>
       </div>
@@ -316,13 +318,13 @@ export default function CampaignsPage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search campaigns by name, keyword, or message…"
+            placeholder={t("Search campaigns by name, keyword, or message…")}
             className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none"
           />
           <div className="inline-flex shrink-0 rounded-lg bg-surface p-1">
             {(["all", "active", "paused"] as const).map((s) => (
               <button
-                key={s}
+                key={label(s)}
                 type="button"
                 onClick={() => setStatusFilter(s)}
                 className={`rounded-md px-3 py-1.5 text-sm capitalize transition-colors ${
@@ -331,7 +333,7 @@ export default function CampaignsPage() {
                     : "text-muted hover:text-foreground"
                 }`}
               >
-                {s}
+                {label(s)}
               </button>
             ))}
           </div>
@@ -340,16 +342,16 @@ export default function CampaignsPage() {
 
       {/* Empty state */}
       {automations.length === 0 && (
-        <div className="panel rounded p-12 text-center">
-          <h3 className="text-lg font-semibold mb-2">No campaigns yet</h3>
+        <div className="panel rounded p-8 text-center sm:p-12">
+          <h3 className="text-lg font-semibold mb-2">{t("No campaigns yet")}</h3>
           <p className="text-sm text-muted mb-6 max-w-sm mx-auto">
-            Create your first comment-to-DM campaign to turn a post or reel into a measurable conversation flow.
+            {t("Create your first comment-to-DM campaign to turn a post or reel into a measurable conversation flow.")}
           </p>
           <Link
             href="/campaigns/new"
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-accent text-sm font-semibold text-white hover:bg-accent-hover transition-colors"
           >
-            Create Campaign
+            {t("Create Campaign")}
           </Link>
         </div>
       )}
@@ -357,7 +359,7 @@ export default function CampaignsPage() {
       {/* No matches for the current filter */}
       {automations.length > 0 && filtered.length === 0 && (
         <div className="panel rounded p-8 text-center text-sm text-muted">
-          No campaigns match your search.
+          {t("No campaigns match your search.")}
         </div>
       )}
 
@@ -371,7 +373,9 @@ export default function CampaignsPage() {
             onClick={() => router.push(`/campaigns/${auto.id}`)}
             className="panel rounded p-4 hover:border-border-hover transition-all cursor-pointer"
           >
-            <div className="flex items-start justify-between gap-4">
+            {/* Wraps rather than compressing: on a phone the action buttons drop
+                to their own line instead of squeezing the campaign summary. */}
+            <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
               {auto.postId && thumbnails[auto.postId] && (
                 videoUrl ? (
                   <button
@@ -380,13 +384,13 @@ export default function CampaignsPage() {
                       e.stopPropagation();
                       setPlayingVideo({ url: videoUrl, postUrl: auto.postUrl });
                     }}
-                    aria-label="Play reel preview"
+                    aria-label={t("Play reel preview")}
                     className="shrink-0"
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={thumbnails[auto.postId]}
-                      alt="Campaign reel"
+                      alt={t("Campaign reel")}
                       className="w-12 h-12 rounded object-cover border border-border hover:border-border-hover"
                       onError={(e) => {
                         e.currentTarget.style.display = "none";
@@ -404,7 +408,7 @@ export default function CampaignsPage() {
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={thumbnails[auto.postId]}
-                      alt="Campaign post"
+                      alt={t("Campaign post")}
                       className="w-12 h-12 rounded object-cover border border-border"
                       onError={(e) => {
                         e.currentTarget.style.display = "none";
@@ -413,8 +417,8 @@ export default function CampaignsPage() {
                   </a>
                 )
               )}
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 mb-2">
+              <div className="min-w-[12rem] flex-1">
+                <div className="flex flex-wrap items-center gap-2 mb-2">
                   <h3 className="text-sm font-semibold truncate">{auto.name}</h3>
                   <span className="shrink-0 rounded-full border border-border px-2 py-0.5 text-xs text-muted">
                     @{auto.instagramAccount.username}
@@ -423,14 +427,24 @@ export default function CampaignsPage() {
                     className={`text-xs px-2 py-0.5 rounded-full font-medium ${
                       auto.isActive
                         ? "bg-success/10 text-success"
-                        : "bg-zinc-500/10 text-zinc-400"
+                        : "bg-zinc-500/10 text-muted"
                     }`}
                   >
-                    {auto.isActive ? "Active" : "Paused"}
+                    {auto.isActive ? t("Active") : t("Paused")}
                   </span>
                   {auto.pendingNextReel && (
-                    <span className="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-400">
-                      Waiting for next reel
+                    <span className="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-warning">
+                      {t("Waiting for next reel")}
+                    </span>
+                  )}
+                  {auto.requireFollow && (
+                    <span className="shrink-0 rounded-full bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
+                      {t("Follow gate")}
+                    </span>
+                  )}
+                  {auto.trackedLinks.length >= 2 && (
+                    <span className="shrink-0 rounded-full bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
+                      {t("2 links")}
                     </span>
                   )}
                 </div>
@@ -448,25 +462,32 @@ export default function CampaignsPage() {
                 </div>
 
                 {/* DM preview */}
-                <p className="text-sm text-muted truncate">&ldquo;{auto.dmMessage}&rdquo;</p>
+                <p className="text-sm text-muted truncate">&ldquo;{auto.dmMessage}{t("”")}</p>
+
+                {/* Tracked link sent */}
+                {auto.trackedLinks[0]?.trackedUrl && (
+                  <p className="mt-2 truncate font-mono text-xs text-zinc-500">
+                    {auto.trackedLinks[0].trackedUrl}
+                  </p>
+                )}
 
                 {/* Stats */}
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs text-zinc-500">
                   <span className="font-medium text-foreground">
-                    {auto._count.dmLogs} runs
+                    {auto._count.dmLogs} {t("runs")}
                   </span>
                   <span>·</span>
                   <span className="font-medium text-foreground">
-                    {auto.analytics.ctr}% CTR
+                    {auto.analytics.ctr}{t("% CTR")}
                   </span>
                   <span>·</span>
-                  <span>{auto.analytics.sent} sent</span>
+                  <span>{auto.analytics.sent} {t("sent")}</span>
                   <span>·</span>
-                  <span>{auto.analytics.skipped} skipped</span>
+                  <span>{auto.analytics.skipped} {t("skipped")}</span>
                   <span>·</span>
-                  <span>{auto.analytics.failed} failed</span>
+                  <span>{auto.analytics.failed} {t("failed")}</span>
                   <span>·</span>
-                  <span>{auto.analytics.clicks} clicks</span>
+                  <span>{auto.analytics.clicks} {t("clicks")}</span>
                 </div>
 
                 {auto.analytics.topKeywords.length > 0 && (
@@ -485,15 +506,24 @@ export default function CampaignsPage() {
 
               {/* Actions */}
               <div
-                className="flex items-center gap-2"
+                className="ml-auto flex items-center gap-2"
                 onClick={(e) => e.stopPropagation()}
               >
+                {/* Copy reel URL */}
+                {auto.postUrl && (
+                  <button
+                    onClick={() => void copyReelUrl(auto)}
+                    className="shrink-0 rounded-full border border-border px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:border-border-hover hover:text-foreground"
+                  >
+                    {copiedId === auto.id ? t("Copied!") : t("Copy URL")}
+                  </button>
+                )}
                 {/* Toggle */}
                 <button
                   onClick={() => toggleActive(auto.id, auto.isActive)}
                   className={`
                     relative w-11 h-6 rounded-full transition-colors
-                    ${auto.isActive ? "bg-accent" : "bg-zinc-700"}
+                    ${auto.isActive ? "bg-accent" : "bg-zinc-300"}
                   `}
                 >
                   <span
@@ -510,7 +540,7 @@ export default function CampaignsPage() {
                     onClick={() =>
                       setMenuOpenId((cur) => (cur === auto.id ? null : auto.id))
                     }
-                    aria-label="More actions"
+                    aria-label={t("More actions")}
                     className="px-2 py-1 rounded text-lg leading-none text-muted hover:text-foreground"
                   >
                     ⋯
@@ -523,10 +553,10 @@ export default function CampaignsPage() {
                       />
                       <div className="absolute right-0 z-20 mt-1 w-36 overflow-hidden rounded-lg border border-border bg-surface shadow-lg">
                         <button
-                          onClick={() => void duplicateAutomation(auto)}
+                          onClick={() => void duplicateAutomation(auto.id)}
                           className="block w-full px-3 py-2 text-left text-sm text-foreground hover:bg-surface-hover"
                         >
-                          Duplicate
+                          {t("Duplicate")}
                         </button>
                         <button
                           onClick={() => {
@@ -535,7 +565,7 @@ export default function CampaignsPage() {
                           }}
                           className="block w-full px-3 py-2 text-left text-sm text-error hover:bg-surface-hover"
                         >
-                          Delete
+                          {t("Delete")}
                         </button>
                       </div>
                     </>
@@ -555,7 +585,7 @@ export default function CampaignsPage() {
           onClick={() => setPlayingVideo(null)}
         >
           <div
-            className="relative flex flex-col items-end gap-2"
+            className="relative flex max-w-full flex-col items-end gap-2"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-4 text-sm">
@@ -566,7 +596,7 @@ export default function CampaignsPage() {
                   rel="noreferrer"
                   className="text-zinc-300 hover:text-white"
                 >
-                  Open on Instagram
+                  {t("Open on Instagram")}
                 </a>
               )}
               <button
@@ -574,7 +604,7 @@ export default function CampaignsPage() {
                 onClick={() => setPlayingVideo(null)}
                 className="text-zinc-300 hover:text-white"
               >
-                Close
+                {t("Close")}
               </button>
             </div>
             <video

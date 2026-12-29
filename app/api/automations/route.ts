@@ -2,9 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
-import { calculateCtr, normalizeTopKeywords } from "@/lib/tracking/analytics";
+import {
+  calculateCtr,
+  CLICK_ROW_SELECT,
+  countUniqueClicksBy,
+  normalizeTopKeywords,
+} from "@/lib/tracking/analytics";
 import { buildTrackedUrl } from "@/lib/tracking/message";
-import { generateTrackedLinkSlug } from "@/lib/tracking/server";
+import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
+import {
+  buildInitialCampaignLinks,
+  syncCampaignLinks,
+} from "@/lib/campaigns/links";
 import { buildReportUrl, generateReportShareSlug } from "@/lib/reports/share";
 import {
   canManageWorkspace,
@@ -26,11 +35,20 @@ const createAutomationSchema = z
     matchAnyPost: z.boolean().optional().default(false),
     keywords: z.array(z.string().min(1).max(50)).max(10).optional().default([]),
     matchAnyWord: z.boolean().optional().default(false),
+    dmTriggerEnabled: z.boolean().optional().default(false),
     dmMessage: z.string().min(1).max(1000),
     openingDmEnabled: z.boolean().optional().default(false),
     openingDmMessage: z.string().max(1000).optional().nullable(),
     openingDmButtonLabel: z.string().max(64).optional().nullable(),
     linkButtonLabel: z.string().max(20).optional().nullable(),
+    requireFollow: z.boolean().optional().default(false),
+    followPromptMessage: z.string().max(1000).optional().nullable(),
+    followPromptButtonLabel: z.string().max(20).optional().nullable(),
+    followUpEnabled: z.boolean().optional().default(false),
+    followUpMessage: z.string().max(1000).optional().nullable(),
+    // Minutes to wait before the follow-up. Capped at 24h so it stays inside
+    // Instagram's messaging window.
+    followUpDelayMinutes: z.number().int().min(0).max(1440).optional().default(0),
     publicReplyEnabled: z.boolean().optional().default(false),
     publicReplyMessage: z.string().max(1000).optional().nullable(),
     publicReplyMessages: z
@@ -43,6 +61,12 @@ const createAutomationSchema = z
       .union([z.string().url(), z.literal("")])
       .optional()
       .nullable(),
+    // Optional second tracked link, rendered as a second DM button.
+    secondaryDestinationUrl: z
+      .union([z.string().url(), z.literal("")])
+      .optional()
+      .nullable(),
+    secondaryButtonLabel: z.string().max(20).optional().nullable(),
     isActive: z.boolean().optional().default(true),
     wholeWordMatch: z.boolean().optional().default(true),
   })
@@ -68,17 +92,25 @@ const createAutomationSchema = z
 const updateAutomationSchema = z.object({
   name: z.string().min(1).max(100).optional(),
   goal: z.string().min(1).max(120).optional().nullable(),
+  instagramAccountId: z.string().min(1).optional(),
   postId: z.string().min(1).optional().nullable(),
   postUrl: z.string().url().optional().nullable(),
   pendingNextReel: z.boolean().optional(),
   matchAnyPost: z.boolean().optional(),
   keywords: z.array(z.string().min(1).max(50)).max(10).optional(),
   matchAnyWord: z.boolean().optional(),
+  dmTriggerEnabled: z.boolean().optional(),
   dmMessage: z.string().min(1).max(1000).optional(),
   openingDmEnabled: z.boolean().optional(),
   openingDmMessage: z.string().max(1000).optional().nullable(),
   openingDmButtonLabel: z.string().max(64).optional().nullable(),
   linkButtonLabel: z.string().max(20).optional().nullable(),
+  requireFollow: z.boolean().optional(),
+  followPromptMessage: z.string().max(1000).optional().nullable(),
+  followPromptButtonLabel: z.string().max(20).optional().nullable(),
+  followUpEnabled: z.boolean().optional(),
+  followUpMessage: z.string().max(1000).optional().nullable(),
+  followUpDelayMinutes: z.number().int().min(0).max(1440).optional(),
   publicReplyEnabled: z.boolean().optional(),
   publicReplyMessage: z.string().max(1000).optional().nullable(),
   publicReplyMessages: z.array(z.string().max(1000)).max(10).optional(),
@@ -91,6 +123,12 @@ const updateAutomationSchema = z.object({
     .union([z.string().url(), z.literal("")])
     .optional()
     .nullable(),
+  // Same semantics for the optional second tracked link / DM button.
+  secondaryDestinationUrl: z
+    .union([z.string().url(), z.literal("")])
+    .optional()
+    .nullable(),
+  secondaryButtonLabel: z.string().max(20).optional().nullable(),
 });
 
 export async function GET(request: NextRequest) {
@@ -125,7 +163,7 @@ export async function GET(request: NextRequest) {
           destinationUrl: true,
           _count: { select: { clicks: true } },
         },
-        orderBy: { createdAt: "asc" },
+        orderBy: TRACKED_LINK_ORDER,
       },
     },
     orderBy: { createdAt: "desc" },
@@ -148,16 +186,15 @@ export async function GET(request: NextRequest) {
     })
   );
 
-  const [statusCounts, clickCounts, keywordCounts] = await Promise.all([
+  const [statusCounts, clickRows, keywordCounts] = await Promise.all([
     prisma.dmLog.groupBy({
       by: ["automationId", "status"],
       where: { workspaceId },
       _count: { _all: true },
     }),
-    prisma.linkClick.groupBy({
-      by: ["automationId"],
+    prisma.linkClick.findMany({
       where: { workspaceId },
-      _count: { _all: true },
+      select: CLICK_ROW_SELECT,
     }),
     prisma.dmLog.groupBy({
       by: ["automationId", "matchedKeyword"],
@@ -196,9 +233,10 @@ export async function GET(request: NextRequest) {
     if (row.status.startsWith("SKIPPED_")) item.skipped += count;
   }
 
-  for (const row of clickCounts) {
-    const item = analytics.get(row.automationId);
-    if (item) item.clicks = row._count._all;
+  const clickCounts = countUniqueClicksBy(clickRows, (row) => row.automationId);
+  for (const [automationId, clicks] of clickCounts) {
+    const item = analytics.get(automationId);
+    if (item) item.clicks = clicks;
   }
 
   for (const automation of automationsWithReports) {
@@ -313,7 +351,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { trackedDestinationUrl } = parsed.data;
+  const linkCreates = buildInitialCampaignLinks({
+    workspaceId,
+    primaryUrl: parsed.data.trackedDestinationUrl,
+    secondaryUrl: parsed.data.secondaryDestinationUrl,
+    secondaryLabel: parsed.data.secondaryButtonLabel,
+  });
 
   const { pendingNextReel, matchAnyPost, matchAnyWord, openingDmEnabled } =
     parsed.data;
@@ -340,6 +383,7 @@ export async function POST(request: NextRequest) {
       matchAnyPost,
       keywords: matchAnyWord ? [] : parsed.data.keywords,
       matchAnyWord,
+      dmTriggerEnabled: parsed.data.dmTriggerEnabled,
       dmMessage: parsed.data.dmMessage,
       openingDmEnabled,
       openingDmMessage: openingDmEnabled
@@ -349,6 +393,20 @@ export async function POST(request: NextRequest) {
         ? parsed.data.openingDmButtonLabel || null
         : null,
       linkButtonLabel: parsed.data.linkButtonLabel || null,
+      requireFollow: parsed.data.requireFollow,
+      followPromptMessage: parsed.data.requireFollow
+        ? parsed.data.followPromptMessage || null
+        : null,
+      followPromptButtonLabel: parsed.data.requireFollow
+        ? parsed.data.followPromptButtonLabel || null
+        : null,
+      followUpEnabled: parsed.data.followUpEnabled,
+      followUpMessage: parsed.data.followUpEnabled
+        ? parsed.data.followUpMessage || null
+        : null,
+      followUpDelayMinutes: parsed.data.followUpEnabled
+        ? parsed.data.followUpDelayMinutes
+        : 0,
       publicReplyEnabled: parsed.data.publicReplyEnabled,
       publicReplyMessages: parsed.data.publicReplyEnabled
         ? publicReplyList
@@ -361,17 +419,8 @@ export async function POST(request: NextRequest) {
       workspaceId,
       instagramAccountId: instagramAccount.id,
       reportShareSlug: generateReportShareSlug(),
-      ...(trackedDestinationUrl
-        ? {
-            trackedLinks: {
-              create: {
-                workspaceId,
-                slug: generateTrackedLinkSlug(),
-                label: "Primary campaign link",
-                destinationUrl: trackedDestinationUrl,
-              },
-            },
-          }
+      ...(linkCreates.length > 0
+        ? { trackedLinks: { create: linkCreates } }
         : {}),
     },
     include: {
@@ -436,7 +485,29 @@ export async function PATCH(request: NextRequest) {
     );
   }
 
-  const { trackedDestinationUrl, ...automationData } = parsed.data;
+  const {
+    trackedDestinationUrl,
+    secondaryDestinationUrl,
+    secondaryButtonLabel,
+    ...automationData
+  } = parsed.data;
+
+  // Moving a campaign to another account: it must be one of this workspace's.
+  if (
+    automationData.instagramAccountId !== undefined &&
+    automationData.instagramAccountId !== existing.instagramAccountId
+  ) {
+    const account = await prisma.instagramAccount.findFirst({
+      where: { id: automationData.instagramAccountId, workspaceId },
+      select: { id: true },
+    });
+    if (!account) {
+      return NextResponse.json(
+        { success: false, error: "Instagram account not found" },
+        { status: 404 }
+      );
+    }
+  }
 
   // Keep dependent fields consistent: any-word clears keywords; a disabled
   // opening DM clears its message and button.
@@ -444,6 +515,14 @@ export async function PATCH(request: NextRequest) {
   if (automationData.openingDmEnabled === false) {
     automationData.openingDmMessage = null;
     automationData.openingDmButtonLabel = null;
+  }
+  if (automationData.requireFollow === false) {
+    automationData.followPromptMessage = null;
+    automationData.followPromptButtonLabel = null;
+  }
+  if (automationData.followUpEnabled === false) {
+    automationData.followUpMessage = null;
+    automationData.followUpDelayMinutes = 0;
   }
   // Any-post / next-reel campaigns carry no specific post.
   if (automationData.matchAnyPost === true || automationData.pendingNextReel === true) {
@@ -463,40 +542,25 @@ export async function PATCH(request: NextRequest) {
     automationData.publicReplyMessage = null;
   }
 
-  const updated = await prisma.automation.update({
-    where: { id: automationId },
-    data: automationData,
-  });
-
-  // Update, create, or clear the campaign's primary tracked link when a
-  // destination URL was supplied. `undefined` means "leave it alone".
-  if (trackedDestinationUrl !== undefined && trackedDestinationUrl !== null) {
-    const primaryLink = await prisma.trackedLink.findFirst({
-      where: { automationId },
-      orderBy: { createdAt: "asc" },
+  // One transaction, so a save never lands half applied. Updating the campaign
+  // first locks its row, which makes a second save of the same campaign wait
+  // for this one before it reads the links.
+  const updated = await prisma.$transaction(async (tx) => {
+    const campaign = await tx.automation.update({
+      where: { id: automationId },
+      data: automationData,
     });
 
-    if (trackedDestinationUrl === "") {
-      if (primaryLink) {
-        await prisma.trackedLink.delete({ where: { id: primaryLink.id } });
-      }
-    } else if (primaryLink) {
-      await prisma.trackedLink.update({
-        where: { id: primaryLink.id },
-        data: { destinationUrl: trackedDestinationUrl },
-      });
-    } else {
-      await prisma.trackedLink.create({
-        data: {
-          workspaceId,
-          automationId,
-          slug: generateTrackedLinkSlug(),
-          label: "Primary campaign link",
-          destinationUrl: trackedDestinationUrl,
-        },
-      });
-    }
-  }
+    await syncCampaignLinks(tx, {
+      workspaceId,
+      automationId,
+      primaryUrl: trackedDestinationUrl,
+      secondaryUrl: secondaryDestinationUrl,
+      secondaryLabel: secondaryButtonLabel,
+    });
+
+    return campaign;
+  });
 
   return NextResponse.json({ success: true, data: updated });
 }
