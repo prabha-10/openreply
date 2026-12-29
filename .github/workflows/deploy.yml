@@ -1,14 +1,21 @@
 name: Deploy
 
-# Deploys main to an instabox server after the CI workflow passes.
+# Every push to main is deployed everywhere after the CI workflow passes: first
+# to the server, then to Cloudflare Pages, the public front of the app.
 #
-# The server has no public address, so nothing here connects to it directly:
-# the instabox CLI uploads the code and runs scripts/deploy-server.sh there.
+# The server has no public address of its own, so the instabox CLI uploads the
+# code and runs scripts/deploy-server.sh there.
 #
 # Settings -> Secrets and variables -> Actions:
-#   * Variable INSTABOX_MACHINE  - the server's name. Until it is set, this
-#                                  workflow is skipped.
-#   * Secret   INSTABOX_API_KEY  - an instabox API key with machines:write.
+#   * Variable INSTABOX_MACHINE       - the server's name. Without it, nothing
+#                                       is deployed.
+#   * Secret   INSTABOX_API_KEY       - an instabox key with machines:write.
+#   * Variable CLOUDFLARE_PROJECT     - the Pages project. Without it, only the
+#                                       server is deployed.
+#   * Secret   CLOUDFLARE_ACCOUNT_ID
+#   * Secret   CLOUDFLARE_API_TOKEN   - with Cloudflare Pages: Edit only.
+#   * Secret   ORIGIN_URL             - the public address of the gateway.
+#   * Secret   ORIGIN_SECRET          - the same value as in the server's .env.
 #
 # The app's own secrets are not in GitHub. They are in
 # /data/workspace/openreply/.env on the server.
@@ -18,38 +25,41 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
-  # Deploys the chosen branch at once, without waiting for CI.
+  # Deploys main at once, without waiting for CI.
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-server
+  group: deploy
   cancel-in-progress: false
 
+env:
+  MACHINE: ${{ vars.INSTABOX_MACHINE }}
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  # Pinned, because these tools get the keys to the server and to Cloudflare.
+  INSTABOX_VERSION: 0.8.951
+  WRANGLER_VERSION: 4.177.0
+
 jobs:
-  deploy:
-    name: Deploy to server
+  server:
+    name: Server
     # event == 'push' keeps out CI runs of pull requests, which can come from
     # anyone's fork.
     if: >-
-      vars.INSTABOX_MACHINE != '' &&
+      vars.INSTABOX_MACHINE != '' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      MACHINE: ${{ vars.INSTABOX_MACHINE }}
-      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       RELEASES: /data/workspace/openreply/releases
-      # Pinned, because this tool can run commands on the server.
-      INSTABOX_VERSION: 0.8.951
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
@@ -77,3 +87,46 @@ jobs:
           # logs shows progress; wait decides whether the deploy succeeded.
           instabox jobs logs "$MACHINE" "$job" -f || true
           instabox jobs wait "$MACHINE" "$job" --timeout 30m
+
+  pages:
+    name: Cloudflare Pages
+    needs: server
+    if: vars.CLOUDFLARE_PROJECT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROJECT: ${{ vars.CLOUDFLARE_PROJECT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install the CLIs
+        run: npm install -g "instabox@$INSTABOX_VERSION" "wrangler@$WRANGLER_VERSION"
+
+      - name: Get the static files of the version the server now runs
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          instabox pull "$MACHINE" /data/workspace/openreply/static.tgz static.tgz
+          tar -xzf static.tgz -C cloudflare
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ORIGIN_URL: ${{ secrets.ORIGIN_URL }}
+          ORIGIN_SECRET: ${{ secrets.ORIGIN_SECRET }}
+        run: |
+          for name in ORIGIN_URL ORIGIN_SECRET; do
+            printf %s "${!name}" | wrangler pages secret put "$name" --project-name "$PROJECT"
+          done
+          wrangler pages deploy cloudflare --project-name "$PROJECT" --branch main --commit-hash "$SHA"

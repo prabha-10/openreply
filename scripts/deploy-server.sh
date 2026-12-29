@@ -19,6 +19,8 @@ failure_log="$base/last-failure.log"
 image=openreply-app:local # the name docker-compose.app.yml uses
 previous=openreply-app:previous
 health_url=http://127.0.0.1:3000/api/health
+gateway_url=http://127.0.0.1:8080/
+server_file=deploy/docker-compose.server.yml
 
 say() { echo "[deploy] $*"; }
 fail() {
@@ -27,7 +29,16 @@ fail() {
 }
 
 compose() {
-  docker compose -p "$project" -f docker-compose.yml -f docker-compose.app.yml "$@"
+  local files=(-f docker-compose.yml -f docker-compose.app.yml)
+  # Releases from before the gateway don't have this file.
+  if [ -f "$server_file" ]; then files+=(-f "$server_file"); fi
+  docker compose -p "$project" "${files[@]}" "$@"
+}
+
+# The gateway must be up, and must turn away a request without the secret.
+gateway_ok() {
+  [ -f "$server_file" ] || return 0
+  [ "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$gateway_url" 2>/dev/null)" = 403 ]
 }
 
 worker_restarts() {
@@ -48,7 +59,7 @@ start() {
     # Docker keeps restarting a worker that crashes, so waiting won't help.
     [ $(($(worker_restarts) - restarts)) -lt 3 ] || return 1
     # 200 only when the database, Redis, the queue and the worker are all fine.
-    if curl -fsS -m 10 -o /dev/null "$health_url" 2>/dev/null; then
+    if curl -fsS -m 10 -o /dev/null "$health_url" 2>/dev/null && gateway_ok; then
       return 0
     fi
     sleep 2
@@ -83,11 +94,16 @@ exec 9>"$base/.deploy.lock"
 flock -n 9 || fail "another deploy is running"
 
 [ -f "$env_file" ] || fail "$env_file does not exist; create it first"
-for name in NEXTAUTH_URL NEXTAUTH_SECRET CRON_SECRET ENCRYPTION_KEY; do
+for name in NEXTAUTH_URL NEXTAUTH_SECRET CRON_SECRET ENCRYPTION_KEY ORIGIN_SECRET; do
   grep -Eq "^$name=.+" "$env_file" || fail "$name is not set in $env_file"
 done
 if grep -Eq '^(ENCRYPTION_KEY=0123456789abcdef|NEXTAUTH_SECRET=replace-with|CRON_SECRET=replace-with)' "$env_file"; then
   fail "$env_file still has an example secret from .env.example"
+fi
+
+# Once sign-in emails work, an empty list lets anyone create an account.
+if grep -Eq '^(RESEND_API_KEY|EMAIL_SERVER)=.+' "$env_file" && ! grep -Eq '^ALLOWED_EMAILS=.+' "$env_file"; then
+  fail "sign-in emails are set up, but ALLOWED_EMAILS in $env_file is empty"
 fi
 
 # --- Build ------------------------------------------------------------------
@@ -130,5 +146,15 @@ if ! start; then
   fail "there is no previous version to go back to"
 fi
 ln -sfn "$release" "$base/current"
+
+# The files Cloudflare Pages serves, from the same build that is now running.
+staging=$(mktemp -d)
+mkdir "$staging/_next"
+container=$(docker create "$image")
+docker cp -q "$container:/app/public/." "$staging/"
+docker cp -q "$container:/app/.next/static" "$staging/_next/static"
+docker rm "$container" >/dev/null
+tar -czf "$base/static.tgz" -C "$staging" .
+rm -rf "$staging"
 
 say "done: $(basename "$release") is running"

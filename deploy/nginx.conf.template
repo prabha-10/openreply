@@ -1,0 +1,58 @@
+# The only way into the app from outside. cloudflare/_worker.js adds the three
+# X- headers; without the right secret, nothing else in here is reachable.
+
+map_hash_bucket_size 256;
+map $http_x_origin_secret $from_cloudflare {
+  default 0;
+  "${ORIGIN_SECRET}" 1;
+}
+
+# An empty key is not limited, so only sign-in attempts count here.
+map "$request_method $uri" $sign_in_visitor {
+  default "";
+  "POST /login" $http_x_client_ip;
+  "~^POST /api/auth/" $http_x_client_ip;
+}
+limit_req_zone $sign_in_visitor zone=sign_in:1m rate=5r/m;
+limit_req_zone $http_x_client_ip zone=all:5m rate=20r/s;
+limit_req_status 429;
+
+server {
+  listen 8080;
+  server_tokens off;
+  client_max_body_size 5m;
+
+  # Docker's own DNS, so that a restarted web container is found again.
+  resolver 127.0.0.11 valid=5s;
+  set $app http://web:3000;
+
+  if ($from_cloudflare = 0) {
+    return 403;
+  }
+
+  proxy_http_version 1.1;
+  proxy_buffer_size 32k;
+  proxy_buffers 8 32k;
+  proxy_read_timeout 90s;
+  proxy_set_header Host $http_x_public_host;
+  proxy_set_header Connection "";
+  proxy_set_header X-Forwarded-Host $http_x_public_host;
+  proxy_set_header X-Forwarded-Proto https;
+  proxy_set_header X-Forwarded-For $http_x_client_ip;
+  proxy_set_header X-Real-IP $http_x_client_ip;
+  proxy_set_header X-Origin-Secret "";
+
+  # Used only on the server itself, and they reveal details about it.
+  location = /api/health { return 404; }
+  location ^~ /api/cron/ { return 404; }
+
+  # Instagram can send many of these at once. The app checks their signatures.
+  location = /api/webhook { proxy_pass $app; }
+  location ^~ /api/zernio/webhook/ { proxy_pass $app; }
+
+  location / {
+    limit_req zone=sign_in burst=5 nodelay;
+    limit_req zone=all burst=100 nodelay;
+    proxy_pass $app;
+  }
+}
